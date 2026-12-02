@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 internal static class ResetMonitorStateTests
 {
@@ -43,6 +44,58 @@ internal static class ResetMonitorStateTests
         Check(!state.ObserveQuota(Week(++time, 0)), "disabled option");
     }
 
+    private static void CheckForecastAcknowledgements(string path, DateTimeOffset now)
+    {
+        var old = Post("old-live", now.AddHours(-16));
+        old.ExpectedBy = now.AddHours(7);
+        var preInstall = Post("pre-install", now.AddMinutes(-15));
+        var longLead = Post("long-lead", now.AddDays(-2));
+        longLead.ExpectedBy = now.AddDays(4);
+        var expired = Post("expired", now.AddHours(-2));
+        expired.ExpectedBy = now.AddMinutes(-1);
+        var feed = new[] { old, old, preInstall, expired, longLead, Post("future", now.AddMinutes(10)) };
+        var state = new ResetMonitorState {
+            StartedAt = now.ToUnixTimeSeconds(), PreferSsh = true,
+            History = new List<ResetMonitorNotice> {
+                new ResetMonitorNotice { PostId = "old-live", Time = old.PostedAt.ToUnixTimeSeconds() },
+                new ResetMonitorNotice { PostId = "old-withdrawn", Time = now.AddHours(-6).ToUnixTimeSeconds() }
+            }
+        };
+        state.Save(path);
+        state = ResetMonitorState.Load(path);
+        Check(!state.PendingForecasts.Any(), "legacy history alone cannot create an unread forecast");
+        var next = state.Next();
+        var newNotices = next.NewForecasts(feed, now);
+        Check(newNotices.Count == 3, "one old live post, one pre-install post, and one dated upcoming post");
+        next.Record(newNotices, now.ToUnixTimeSeconds());
+        Check(!state.PendingForecasts.Any() && state.History.Count == 2, "registration is copy-on-write");
+        Check(next.History.Count == 4 && next.PendingForecasts.Count() == 3, "upgrade in place and deduplicate");
+        next.Save(path);
+        state = ResetMonitorState.Load(path);
+        Check(state.PendingForecasts.Count() == 3 && !state.NewForecasts(feed, now).Any(), "restore without requeueing");
+        next = state.Next();
+        next.AcknowledgeForecast("pre-install");
+        next.AcknowledgeForecast("long-lead");
+        Check(state.PendingForecasts.Count() == 3 && next.PendingForecasts.Single().PostId == "old-live",
+            "an uncommitted acknowledgement must not change the saved state or another post");
+        next.Save(path);
+        state = ResetMonitorState.Load(path);
+        Check(state.PreferSsh && state.PendingForecasts.Single().PostId == "old-live" &&
+            !state.NewForecasts(feed, now).Any(), "acknowledged posts stay closed after restart");
+        var later = now.AddDays(3);
+        next = state.Next();
+        next.Record(Enumerable.Range(0, 65).Select(i => new ResetMonitorNotice { Time = later.ToUnixTimeSeconds() }),
+            later.ToUnixTimeSeconds());
+        Check(next.PendingForecasts.Single().PostId == "old-live", "keep unread even past deadline and history limit");
+        Check(!next.History.Any(n => n.PostId == "pre-install") && !next.NewForecasts(new[] { longLead, preInstall }, later).Any(),
+            "eligible acknowledged ID survives trimming and stale posts stay hidden");
+        next.AcknowledgeForecast("old-live");
+        next.Save(path);
+        state = ResetMonitorState.Load(path);
+        Check(!state.PendingForecasts.Any() && !state.NewForecasts(new[] { old }, later).Any(),
+            "dismiss an overdue forecast and keep it closed");
+    }
+
     public static void Main()
     {
         string dir = Path.Combine(Path.GetTempPath(), "CodexResetStateTest-" + Guid.NewGuid().ToString("N"));
@@ -54,13 +107,13 @@ internal static class ResetMonitorStateTests
             var now = start.AddMinutes(5);
             var fresh = Post("2", now.AddMinutes(-1));
             fresh.ExpectedBy = now.AddHours(4);
-            var events = new[] { Post("1", start.AddSeconds(-1)), fresh, fresh, Post("3", now.AddMinutes(10)) };
+            var events = new[] { Post("1", start.AddDays(-2)), fresh, fresh, Post("3", now.AddMinutes(10)) };
             var next = state.Next();
             next.PreferSsh = true;
             next.ForecastStatus = "Test source online";
             next.ForecastCheckedAt = now.ToUnixTimeSeconds();
             var additions = next.NewForecasts(events, now);
-            Check(additions.Count == 1 && additions[0].PostId == "2", "first-run baseline and duplicate");
+            Check(additions.Count == 1 && additions[0].PostId == "2", "fresh post and duplicate");
             next.Record(additions, now.ToUnixTimeSeconds());
             Check(state.History.Count == 0, "copy before commit");
             next.Quota = new QuotaSample { AccountKey = "test", SampledAt = now.ToUnixTimeSeconds(),
@@ -83,6 +136,7 @@ internal static class ResetMonitorStateTests
             reloaded.Save(path);
             Check(ResetMonitorState.Load(path).History.Count == 2, "replace existing state");
             Check(reloaded.NewForecasts(new[] { Post("4", now) }, now.AddHours(25)).Count == 0, "stale replay");
+            CheckForecastAcknowledgements(path, now);
             CheckCountdown(path, now.ToUnixTimeSeconds());
             Console.WriteLine("Monitor state and restart tests passed.");
         }

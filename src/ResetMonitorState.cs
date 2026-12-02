@@ -14,6 +14,15 @@ internal sealed class ResetMonitorNotice
     [DataMember(EmitDefaultValue = false)] public string PostId;
     [DataMember(EmitDefaultValue = false)] public string Url;
     [DataMember(EmitDefaultValue = false)] public long? ExpectedBy;
+    // Missing on notices from versions that did not track a user's acknowledgement.
+    [DataMember(EmitDefaultValue = false)] public bool? ForecastAcknowledged;
+
+    internal ResetMonitorNotice AcknowledgedCopy()
+    {
+        var copy = (ResetMonitorNotice)MemberwiseClone();
+        copy.ForecastAcknowledged = true;
+        return copy;
+    }
 
     internal string DisplayMessage()
     {
@@ -98,27 +107,45 @@ internal sealed class ResetMonitorState
 
     internal List<ResetMonitorNotice> NewForecasts(IEnumerable<ResetAnnouncement> posts, DateTimeOffset now)
     {
-        var known = new HashSet<string>(History.Where(n => n.PostId != null).Select(n => n.PostId));
-        long since = Math.Max(StartedAt, now.AddDays(-1).ToUnixTimeSeconds());
+        var known = new HashSet<string>(History.Where(n => n.ForecastAcknowledged.HasValue).Select(n => n.PostId));
+        var since = now.AddDays(-1);
         var results = new List<ResetMonitorNotice>();
         foreach (var post in posts.OrderBy(p => p.PostedAt))
         {
-            long postedAt = post.PostedAt.ToUnixTimeSeconds();
-            if (postedAt < since || post.PostedAt > now || !known.Add(post.PostId))
+            if (post.PostedAt > now || post.ExpectedBy <= now ||
+                (!post.ExpectedBy.HasValue && post.PostedAt < since) || !known.Add(post.PostId))
                 continue;
             results.Add(new ResetMonitorNotice {
-                Time = postedAt, Title = "Tibo 发布重置预告", Message = post.Text, Url = post.Url, PostId = post.PostId,
+                Time = post.PostedAt.ToUnixTimeSeconds(), Title = "Tibo 发布重置预告", Message = post.Text,
+                Url = post.Url, PostId = post.PostId, ForecastAcknowledged = false,
                 ExpectedBy = post.ExpectedBy.HasValue ? (long?)post.ExpectedBy.Value.ToUnixTimeSeconds() : null
             });
         }
         return results;
     }
 
+    internal IEnumerable<ResetMonitorNotice> PendingForecasts
+    {
+        get { return History.Where(n => n.ForecastAcknowledged == false).OrderBy(n => n.Time); }
+    }
+
+    internal void AcknowledgeForecast(string postId)
+    {
+        int index = History.FindIndex(n => n.PostId == postId && n.ForecastAcknowledged == false);
+        if (index >= 0) History[index] = History[index].AcknowledgedCopy();
+    }
+
     internal void Record(IEnumerable<ResetMonitorNotice> additions, long now)
     {
-        // Preserve all post IDs that could still qualify for replay after a restart.
-        History.AddRange(additions);
+        foreach (var notice in additions)
+        {
+            // A live feed can confirm that a previously recorded (legacy) forecast still applies.
+            int existing = notice.PostId == null ? -1 : History.FindIndex(n => n.PostId == notice.PostId);
+            if (existing < 0) History.Add(notice);
+            else if (!History[existing].ForecastAcknowledged.HasValue) History[existing] = notice;
+        }
         if (History.Count > 60)
-            History = History.Where((n, i) => i >= History.Count - 60 || n.Time >= now - 86400).ToList();
+            History = History.Where((n, i) => i >= History.Count - 60 || n.Time >= now - 86400 ||
+                n.ForecastAcknowledged == false || n.ExpectedBy > now).ToList();
     }
 }

@@ -7,38 +7,54 @@ using System.Windows.Forms;
 
 internal sealed class ResetPopupQueue : IDisposable
 {
-    private readonly Queue<Tuple<string, string, string>> pending = new Queue<Tuple<string, string, string>>();
-    private ResetPopup active;
+    private readonly PopupQueue notifications = new PopupQueue();
+    private readonly PopupQueue forecasts = new PopupQueue();
 
     internal void Enqueue(string title, string message, string url)
     {
-        pending.Enqueue(Tuple.Create(title, message, url));
-        if (active == null)
-            ShowNext();
+        notifications.Enqueue(() => new ResetPopup(title, message, url, null));
     }
 
-    private void ShowNext()
+    internal void EnqueueForecast(string title, string message, string url, Func<bool> acknowledge)
     {
-        if (pending.Count == 0)
-            return;
-
-        var next = pending.Dequeue();
-        active = new ResetPopup(next.Item1, next.Item2, next.Item3);
-        active.FormClosed += PopupClosed;
-        active.Show();
-    }
-
-    private void PopupClosed(object sender, FormClosedEventArgs e)
-    {
-        active = null;
-        ShowNext();
+        forecasts.Enqueue(() => new ResetPopup(title, message, url, acknowledge));
     }
 
     public void Dispose()
     {
-        pending.Clear();
-        if (active != null)
+        forecasts.Dispose();
+        notifications.Dispose();
+    }
+
+    private sealed class PopupQueue : IDisposable
+    {
+        private readonly Queue<Func<ResetPopup>> pending = new Queue<Func<ResetPopup>>();
+        private ResetPopup active;
+
+        internal void Enqueue(Func<ResetPopup> create)
         {
+            pending.Enqueue(create);
+            if (active == null) ShowNext();
+        }
+
+        private void ShowNext()
+        {
+            if (pending.Count == 0) return;
+            active = pending.Dequeue()();
+            active.FormClosed += PopupClosed;
+            active.Show();
+        }
+
+        private void PopupClosed(object sender, FormClosedEventArgs e)
+        {
+            active = null;
+            if (e.CloseReason == CloseReason.UserClosing) ShowNext();
+        }
+
+        public void Dispose()
+        {
+            pending.Clear();
+            if (active == null) return;
             active.FormClosed -= PopupClosed;
             active.Dispose();
             active = null;
@@ -48,7 +64,9 @@ internal sealed class ResetPopupQueue : IDisposable
 
 internal sealed class ResetPopup : Form
 {
-    private readonly Timer lifetime = new Timer { Interval = 20000 };
+    private readonly Timer lifetime;
+    private readonly Func<bool> acknowledge;
+    private bool acknowledged;
     private readonly Label heading;
     private readonly Label body;
     private readonly LinkLabel close;
@@ -56,8 +74,9 @@ internal sealed class ResetPopup : Form
     private readonly Panel accent;
     private readonly Font headingFont;
 
-    internal ResetPopup(string title, string message, string url)
+    internal ResetPopup(string title, string message, string url, Func<bool> acknowledge)
     {
+        this.acknowledge = acknowledge;
         Text = title;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -71,8 +90,16 @@ internal sealed class ResetPopup : Form
 
         heading = new Label { Text = title, Font = headingFont, AutoEllipsis = true, UseMnemonic = false };
         body = new Label { Text = message, AutoEllipsis = true, UseMnemonic = false };
-        close = MakeLink("关闭");
-        close.LinkClicked += delegate { Close(); };
+        close = MakeLink(acknowledge == null ? "关闭" : "我知道了");
+        close.LinkClicked += delegate
+        {
+            if (acknowledge != null)
+            {
+                acknowledged = acknowledge();
+                if (!acknowledged) return;
+            }
+            Close();
+        };
         accent = new Panel { BackColor = SystemColors.Highlight };
         Controls.AddRange(new Control[] { heading, body, close, accent });
 
@@ -95,7 +122,11 @@ internal sealed class ResetPopup : Form
             Controls.Add(source);
         }
 
-        lifetime.Tick += delegate { Close(); };
+        if (acknowledge == null)
+        {
+            lifetime = new Timer { Interval = 20000 };
+            lifetime.Tick += delegate { Close(); };
+        }
         Location = Screen.FromPoint(Cursor.Position).WorkingArea.Location;
     }
 
@@ -122,13 +153,16 @@ internal sealed class ResetPopup : Form
             int headingWidth = textWidth - closeWidth - gap;
             int headingHeight = TextRenderer.MeasureText(graphics, heading.Text, headingFont,
                 new Size(headingWidth, int.MaxValue), flags).Height + 2;
-            int bodyHeight = Math.Min(area.Height / 2, TextRenderer.MeasureText(graphics, body.Text, Font,
-                new Size(textWidth, int.MaxValue), flags).Height + 2);
             int linkHeight = TextRenderer.MeasureText(graphics, close.Text, Font).Height + 2;
 
             heading.SetBounds(pad, pad, headingWidth, headingHeight);
             close.SetBounds(width - pad - closeWidth, pad, closeWidth, linkHeight);
-            body.SetBounds(pad, Math.Max(heading.Bottom, close.Bottom) + gap, textWidth, bodyHeight);
+            int bodyTop = Math.Max(heading.Bottom, close.Bottom) + gap;
+            int footer = pad + (source == null ? 0 : gap + linkHeight);
+            int available = Math.Max(linkHeight, area.Height / 2 - 2 * gap - bodyTop - footer);
+            int bodyHeight = Math.Min(available, TextRenderer.MeasureText(graphics, body.Text, Font,
+                new Size(textWidth, int.MaxValue), flags).Height + 2);
+            body.SetBounds(pad, bodyTop, textWidth, bodyHeight);
             int bottom = body.Bottom;
             if (source != null)
             {
@@ -138,7 +172,8 @@ internal sealed class ResetPopup : Form
 
             ClientSize = new Size(width, bottom + pad);
             accent.SetBounds(0, 0, Math.Max(2, pad / 4), Height);
-            Location = new Point(area.Right - Width - gap, area.Bottom - Height - gap);
+            int top = acknowledge == null ? area.Bottom - Height - gap : area.Top + gap;
+            Location = new Point(area.Right - Width - gap, top);
         }
     }
 
@@ -158,7 +193,14 @@ internal sealed class ResetPopup : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        lifetime.Start();
+        if (lifetime != null) lifetime.Start();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (acknowledge != null && !acknowledged && e.CloseReason == CloseReason.UserClosing)
+            e.Cancel = true;
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -171,7 +213,7 @@ internal sealed class ResetPopup : Form
     {
         if (disposing)
         {
-            lifetime.Dispose();
+            if (lifetime != null) lifetime.Dispose();
             headingFont.Dispose();
         }
         base.Dispose(disposing);

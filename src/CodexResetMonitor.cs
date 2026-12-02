@@ -111,6 +111,8 @@ internal sealed class CodexResetMonitor : ApplicationContext
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (s, e) => OpenStatus();
         tray.Visible = true;
+        foreach (var notice in state.PendingForecasts)
+            ShowForecast(notice);
         timer.Interval = 200;
         timer.Tick += (s, e) => { timer.Interval = 5 * 60 * 1000; Check(); };
         timer.Start();
@@ -262,7 +264,27 @@ internal sealed class CodexResetMonitor : ApplicationContext
         next.Record(notices, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Commit(next);
         foreach (var notice in notices)
-            popups.Enqueue(notice.Title, notice.DisplayMessage(), notice.Url);
+        {
+            if (notice.PostId != null) ShowForecast(notice);
+            else popups.Enqueue(notice.Title, notice.DisplayMessage(), notice.Url);
+        }
+    }
+
+    private void ShowForecast(ResetMonitorNotice notice)
+    {
+        popups.EnqueueForecast(notice.Title, notice.DisplayMessage(), notice.Url, () => {
+            var next = state.Next();
+            next.AcknowledgeForecast(notice.PostId);
+            try { Commit(next); }
+            catch (Exception error)
+            {
+                MessageBox.Show("确认未保存，请再点一次「我知道了」。" + Environment.NewLine + error.Message,
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+            RefreshStatus();
+            return true;
+        });
     }
 
     private static string WindowLabel(string id, int? duration, bool secondary)
@@ -331,6 +353,8 @@ internal sealed class CodexResetMonitor : ApplicationContext
         if (state.CountdownAttemptAt > 0)
             view.AppendLine("上次满额触发 " + LocalTime(state.CountdownAttemptAt) + "　" + state.CountdownResult);
         view.AppendLine().AppendLine("Tibo 重置预告" + (readingFeed ? " · 检查中" : ""));
+        int unread = state.PendingForecasts.Count();
+        if (unread > 0) view.AppendLine("待确认预告　" + unread + " 条");
         if (state.ForecastCheckedAt > 0) view.AppendLine("上次检查 " + LocalTime(state.ForecastCheckedAt));
         view.AppendLine(feedStatus ?? state.ForecastStatus ?? "等待首次检查");
         view.AppendLine("公告来源　https://codex-resets.com/");
